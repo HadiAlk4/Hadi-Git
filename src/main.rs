@@ -87,46 +87,80 @@ fn main() {
         }
 
         Commands::WriteTree => {
-            let mut entries = Vec::new();
-
-            let paths = fs::read_dir(".").expect("failed to read current directory");
-
-            for path_result in paths {
-                let entry = path_result.expect("failed to read directory entry");
-                let file_name = entry.file_name().into_string().expect("invalid file name");
-
-                if file_name == "target" || file_name.starts_with(".") || file_name == "main" {
-                    continue;
-                }
-
-                let file_type = entry.file_type().expect("failed to get file type");
-
-                if file_type.is_file() {
-                    entries.push(file_name);
-                }
-            }
-
-            entries.sort();
-
-            let mut tree_body = Vec::new();
-            use std::io::Write;
-
-            for file_name in entries {
-                let content = fs::read(&file_name).unwrap_or_else(|_| panic!("Could not read file: {}", file_name));
-                let (_, hash_bytes) = store_object("blob", &content);
-
-                write!(&mut tree_body, "100644 {}\0", file_name).expect("Failed to write tree entry header");
-                tree_body.extend_from_slice(&hash_bytes);
-            }
-
-            let (tree_hash_string, _) = store_object("tree", &tree_body);
-            println!("{}", tree_hash_string);
+            let (tree_hash, _) = write_tree(Path::new("."), true).expect("failed to write root tree");
+            println!("{tree_hash}");
         }
 
         Commands::CommitTree { tree_sha, parents, message } => {
             commit_tree(&tree_sha, &parents, &message);
         }
     }
+}
+
+struct TreeEntry {
+    mode: &'static str,
+    name: String,
+    hash: [u8; 20],
+    is_dir: bool,
+}
+
+fn write_tree(dir: &Path, is_root: bool) -> Option<(String, [u8; 20])> {
+    let mut entries = Vec::new();
+    let paths = fs::read_dir(dir).unwrap_or_else(|_| panic!("failed to read directory {}", dir.display()));
+
+    for path_result in paths {
+        let entry = path_result.expect("failed to read directory entry");
+        let file_name = entry.file_name().into_string().expect("invalid file name");
+        if file_name.starts_with('.') || file_name == "target" {
+            continue;
+        }
+
+        let file_type = entry.file_type().expect("failed to get file type");
+        let path = entry.path();
+        if file_type.is_dir() {
+            if let Some((_, hash)) = write_tree(&path, false) {
+                entries.push(TreeEntry {
+                    mode: "40000",
+                    name: file_name,
+                    hash,
+                    is_dir: true,
+                });
+            }
+        } else if file_type.is_file() {
+            let content = fs::read(&path).unwrap_or_else(|_| panic!("Could not read file: {}", path.display()));
+            let (_, hash) = store_object("blob", &content);
+            entries.push(TreeEntry {
+                mode: "100644",
+                name: file_name,
+                hash,
+                is_dir: false,
+            });
+        }
+    }
+
+    // Git does not record empty directories.
+    if entries.is_empty() && !is_root {
+        return None;
+    }
+
+    // A directory sorts as its name plus a trailing slash.
+    entries.sort_by(|left, right| tree_sort_key(left).cmp(&tree_sort_key(right)));
+
+    let mut body = Vec::new();
+    use std::io::Write;
+    for entry in &entries {
+        write!(&mut body, "{} {}\0", entry.mode, entry.name).expect("failed to write tree entry");
+        body.extend_from_slice(&entry.hash);
+    }
+    Some(store_object("tree", &body))
+}
+
+fn tree_sort_key(entry: &TreeEntry) -> Vec<u8> {
+    let mut key = entry.name.clone().into_bytes();
+    if entry.is_dir {
+        key.push(b'/');
+    }
+    key
 }
 
 struct Signature {
