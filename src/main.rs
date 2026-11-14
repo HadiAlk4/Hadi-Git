@@ -53,6 +53,7 @@ fn main() {
 
             fs::create_dir_all(".hgit/objects").expect("did not create main hgit folder");
             fs::create_dir_all(".hgit/refs/heads").expect("did not create sub hgit folders");
+            fs::write(".hgit/HEAD", "ref: refs/heads/main\n").expect("did not write HEAD");
         }
 
         Commands::HashObject { file } => {
