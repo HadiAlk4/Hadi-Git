@@ -41,6 +41,9 @@ enum Commands
         message: String,
     },
     Log,
+    Checkout {
+        commit: String,
+    },
 }
 fn main() {
 
@@ -88,6 +91,78 @@ fn main() {
         Commands::Log => {
             log_history();
         }
+
+        Commands::Checkout { commit } => {
+            checkout_commit(&commit);
+        }
+    }
+}
+
+fn checkout_commit(commit: &str) {
+    let commit = require_object(commit, "commit");
+    let data = read_object(&commit);
+    let (kind, content) = object_body(&data);
+    if kind != "commit" {
+        panic!("{commit} is a {kind}, expected a commit");
+    }
+    let text = String::from_utf8_lossy(content);
+    let header = text.split_once("\n\n").map(|(header, _)| header).unwrap_or(text.as_ref());
+    let tree = header
+        .lines()
+        .find_map(|line| line.strip_prefix("tree "))
+        .unwrap_or_else(|| panic!("commit {commit} has no tree"));
+    restore_tree(tree, Path::new("."));
+}
+
+fn restore_tree(tree_hash: &str, dir: &Path) {
+    let data = read_object(tree_hash);
+    let (kind, content) = object_body(&data);
+    if kind != "tree" {
+        panic!("{tree_hash} is a {kind}, expected a tree");
+    }
+    let entries = parse_tree_entries(content);
+    fs::create_dir_all(dir).unwrap_or_else(|_| panic!("failed to create directory {}", dir.display()));
+
+    let names: std::collections::HashSet<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+    let existing = fs::read_dir(dir).unwrap_or_else(|_| panic!("failed to read directory {}", dir.display()));
+    for item in existing {
+        let item = item.expect("failed to read directory entry");
+        let name = item.file_name().into_string().expect("invalid file name");
+        if name.starts_with('.') || name == "target" || names.contains(name.as_str()) {
+            continue;
+        }
+        remove_worktree_path(&item.path());
+    }
+
+    for entry in &entries {
+        let path = dir.join(&entry.name);
+        if entry.mode == "40000" {
+            if path.is_file() {
+                fs::remove_file(&path).unwrap_or_else(|_| panic!("failed to replace file {}", path.display()));
+            }
+            restore_tree(&entry.hash, &path);
+        } else {
+            if path.is_dir() {
+                fs::remove_dir_all(&path).unwrap_or_else(|_| panic!("failed to replace directory {}", path.display()));
+            }
+            let blob = read_object(&entry.hash);
+            let (blob_kind, bytes) = object_body(&blob);
+            if blob_kind != "blob" {
+                panic!("{} is a {blob_kind}, expected a blob", entry.hash);
+            }
+            fs::write(&path, bytes).unwrap_or_else(|_| panic!("failed to write {}", path.display()));
+        }
+    }
+}
+
+fn remove_worktree_path(path: &Path) {
+    let file_type = fs::symlink_metadata(path)
+        .unwrap_or_else(|_| panic!("failed to inspect {}", path.display()))
+        .file_type();
+    if file_type.is_dir() {
+        fs::remove_dir_all(path).unwrap_or_else(|_| panic!("failed to remove {}", path.display()));
+    } else {
+        fs::remove_file(path).unwrap_or_else(|_| panic!("failed to remove {}", path.display()));
     }
 }
 
@@ -211,27 +286,40 @@ fn object_body(data: &[u8]) -> (&str, &[u8]) {
     (kind, &data[null_pos + 1..])
 }
 
-fn print_tree(mut content: &[u8]) {
+struct ParsedTreeEntry {
+    mode: String,
+    name: String,
+    hash: String,
+}
+
+fn parse_tree_entries(mut content: &[u8]) -> Vec<ParsedTreeEntry> {
+    let mut entries = Vec::new();
     while !content.is_empty() {
         let space = content.iter().position(|&byte| byte == b' ').expect("tree entry missing mode");
-        let mode = std::str::from_utf8(&content[..space]).expect("tree mode is not utf-8");
+        let mode = std::str::from_utf8(&content[..space]).expect("tree mode is not utf-8").to_string();
         content = &content[space + 1..];
 
         let null_pos = content.iter().position(|&byte| byte == 0).expect("tree entry missing name");
-        let name = std::str::from_utf8(&content[..null_pos]).expect("tree name is not utf-8");
+        let name = std::str::from_utf8(&content[..null_pos]).expect("tree name is not utf-8").to_string();
         content = &content[null_pos + 1..];
         if content.len() < 20 {
             panic!("tree entry hash is truncated");
         }
         let hash = hex::encode(&content[..20]);
         content = &content[20..];
+        entries.push(ParsedTreeEntry { mode, name, hash });
+    }
+    entries
+}
 
-        let kind = match mode {
+fn print_tree(content: &[u8]) {
+    for entry in parse_tree_entries(content) {
+        let kind = match entry.mode.as_str() {
             "40000" => "tree",
             "160000" => "commit",
             _ => "blob",
         };
-        println!("{mode} {kind} {hash} {name}");
+        println!("{} {kind} {} {}", entry.mode, entry.hash, entry.name);
     }
 }
 
