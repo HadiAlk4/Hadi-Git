@@ -40,6 +40,7 @@ enum Commands
         #[arg(short = 'm')]
         message: String,
     },
+    Log,
 }
 fn main() {
 
@@ -83,7 +84,51 @@ fn main() {
         Commands::Commit { message } => {
             commit_head(&message);
         }
+
+        Commands::Log => {
+            log_history();
+        }
     }
+}
+
+fn log_history() {
+    let branch = head_branch();
+    let tip = read_ref(&branch).unwrap_or_else(|| panic!("branch has no commits: {branch}"));
+    let mut pending = vec![tip];
+    let mut seen = std::collections::HashSet::new();
+
+    while let Some(hash) = pending.pop() {
+        if !seen.insert(hash.clone()) {
+            continue;
+        }
+        let parents = print_commit(&hash);
+        for parent in parents.into_iter().rev() {
+            pending.push(parent);
+        }
+    }
+}
+
+fn print_commit(hash: &str) -> Vec<String> {
+    let data = read_object(hash);
+    let (kind, content) = object_body(&data);
+    if kind != "commit" {
+        panic!("{hash} is a {kind}, expected a commit");
+    }
+    let text = String::from_utf8_lossy(content);
+    let header = text.split_once("\n\n").map(|(header, _)| header).unwrap_or(text.as_ref());
+    let parents: Vec<String> = header
+        .lines()
+        .filter_map(|line| line.strip_prefix("parent "))
+        .map(str::to_string)
+        .collect();
+
+    println!("commit {hash}");
+    print!("{text}");
+    if !text.ends_with('\n') {
+        println!();
+    }
+    println!();
+    parents
 }
 
 fn commit_head(message: &str) {
