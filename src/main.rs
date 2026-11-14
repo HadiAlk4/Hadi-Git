@@ -62,28 +62,8 @@ fn main() {
             println!("SHA-1 Hash:\n{}", hash_string);
         }
 
-        Commands::CatFile { pretty, object } => { // locate the file, read compressed bytes, decompress the data, strip the header 
-            let sub_folder_path = format!(".hgit/objects/{}", &object[0..2]);
-            let file_path = format!("{}/{}", sub_folder_path, &object[2..]);
-
-            use flate2::read::ZlibDecoder;
-            use std::io::Read;
-
-            let compressed_data = fs::read(&file_path).unwrap_or_else(|_| panic!("Could not find object: {}", object));
-            let mut decoder = ZlibDecoder::new(&compressed_data[..]);
-            let mut uncompressed_data = Vec::new();
-            decoder.read_to_end(&mut uncompressed_data).expect("Failed to decompress object data");
-
-            if let Some(null_pos) = uncompressed_data.iter().position(|&b| b == 0){
-                let content_bytes = &uncompressed_data[null_pos + 1..];
-
-                let content_string = String::from_utf8_lossy(content_bytes);
-
-                if pretty {
-                    print!("{}", content_string);
-                }
-            }
-        
+        Commands::CatFile { pretty, object } => {
+            cat_file(pretty, &object);
         }
 
         Commands::WriteTree => {
@@ -94,6 +74,70 @@ fn main() {
         Commands::CommitTree { tree_sha, parents, message } => {
             commit_tree(&tree_sha, &parents, &message);
         }
+    }
+}
+
+fn cat_file(pretty: bool, object: &str) {
+    if !pretty {
+        return;
+    }
+    let data = read_object(object);
+    let (kind, content) = object_body(&data);
+    match kind {
+        "blob" => {
+            use std::io::Write;
+            std::io::stdout().write_all(content).expect("failed to write blob");
+        }
+        "commit" => print!("{}", String::from_utf8_lossy(content)),
+        "tree" => print_tree(content),
+        other => panic!("unknown object type: {other}"),
+    }
+}
+
+fn read_object(object: &str) -> Vec<u8> {
+    let object = object.to_ascii_lowercase();
+    if object.len() < 3 {
+        panic!("object id is too short: {object}");
+    }
+    let path = format!(".hgit/objects/{}/{}", &object[..2], &object[2..]);
+    let compressed = fs::read(&path).unwrap_or_else(|_| panic!("Could not find object: {object}"));
+
+    use flate2::read::ZlibDecoder;
+    use std::io::Read;
+    let mut decoder = ZlibDecoder::new(&compressed[..]);
+    let mut data = Vec::new();
+    decoder.read_to_end(&mut data).expect("Failed to decompress object data");
+    data
+}
+
+fn object_body(data: &[u8]) -> (&str, &[u8]) {
+    let null_pos = data.iter().position(|&byte| byte == 0).expect("object missing header");
+    let header = std::str::from_utf8(&data[..null_pos]).expect("object header is not utf-8");
+    let kind = header.split(' ').next().expect("object header missing type");
+    (kind, &data[null_pos + 1..])
+}
+
+fn print_tree(mut content: &[u8]) {
+    while !content.is_empty() {
+        let space = content.iter().position(|&byte| byte == b' ').expect("tree entry missing mode");
+        let mode = std::str::from_utf8(&content[..space]).expect("tree mode is not utf-8");
+        content = &content[space + 1..];
+
+        let null_pos = content.iter().position(|&byte| byte == 0).expect("tree entry missing name");
+        let name = std::str::from_utf8(&content[..null_pos]).expect("tree name is not utf-8");
+        content = &content[null_pos + 1..];
+        if content.len() < 20 {
+            panic!("tree entry hash is truncated");
+        }
+        let hash = hex::encode(&content[..20]);
+        content = &content[20..];
+
+        let kind = match mode {
+            "40000" => "tree",
+            "160000" => "commit",
+            _ => "blob",
+        };
+        println!("{mode} {kind} {hash} {name}");
     }
 }
 
