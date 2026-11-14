@@ -36,6 +36,10 @@ enum Commands
         #[arg(short = 'm')]
         message: String,
     },
+    Commit {
+        #[arg(short = 'm')]
+        message: String,
+    },
 }
 fn main() {
 
@@ -72,9 +76,54 @@ fn main() {
         }
 
         Commands::CommitTree { tree_sha, parents, message } => {
-            commit_tree(&tree_sha, &parents, &message);
+            let hash = commit_tree(&tree_sha, &parents, &message);
+            println!("{hash}");
+        }
+
+        Commands::Commit { message } => {
+            commit_head(&message);
         }
     }
+}
+
+fn commit_head(message: &str) {
+    let branch = head_branch();
+    let mut parents = Vec::new();
+    if let Some(tip) = read_ref(&branch) {
+        parents.push(tip);
+    }
+
+    let (tree_sha, _) = write_tree(Path::new("."), true).expect("failed to write root tree");
+    let hash = commit_tree(&tree_sha, &parents, message);
+    update_ref(&branch, &hash);
+    println!("{hash}");
+}
+
+fn head_branch() -> String {
+    let head = fs::read_to_string(".hgit/HEAD").expect("missing .hgit/HEAD; run init first");
+    let head = head.trim();
+    head.strip_prefix("ref: ")
+        .unwrap_or_else(|| panic!("HEAD must point at a branch, got: {head}"))
+        .to_string()
+}
+
+fn read_ref(branch: &str) -> Option<String> {
+    let path = Path::new(".hgit").join(branch);
+    let tip = fs::read_to_string(&path).ok()?;
+    let tip = tip.trim();
+    if tip.is_empty() {
+        None
+    } else {
+        Some(tip.to_string())
+    }
+}
+
+fn update_ref(branch: &str, hash: &str) {
+    let path = Path::new(".hgit").join(branch);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("failed to create ref directory");
+    }
+    fs::write(&path, format!("{hash}\n")).expect("failed to update branch");
 }
 
 fn cat_file(pretty: bool, object: &str) {
@@ -214,7 +263,7 @@ struct Signature {
     tz: String,
 }
 
-fn commit_tree(tree_sha: &str, parents: &[String], message: &str) {
+fn commit_tree(tree_sha: &str, parents: &[String], message: &str) -> String {
     let tree_sha = require_object(tree_sha, "tree");
     let parents: Vec<String> = parents
         .iter()
@@ -259,7 +308,7 @@ fn commit_tree(tree_sha: &str, parents: &[String], message: &str) {
     }
 
     let (hash, _) = store_object("commit", body.as_bytes());
-    println!("{hash}");
+    hash
 }
 
 fn signature(
